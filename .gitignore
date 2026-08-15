@@ -1,0 +1,17 @@
+# Data and Results
+data
+datasets
+results
+
+# Experiment 
+wandb
+log
+
+
+# --- 個人自定義 Debug 與權重 ---
+# 排除你最近寫的 debug txt
+FORCE_DEBUG.txt
+
+# 排除如果你有手動下載權重檔案 (.pth 或 .bin)
+*.pth
+

@@ -14,6 +14,7 @@ from PIL import Image
 
 import torch
 import torch.utils.checkpoint
+torch.backends.cudnn.enabled = False
 
 from accelerate import Accelerator
 from accelerate.logging import get_logger
