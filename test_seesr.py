@@ -14,7 +14,6 @@ from PIL import Image
 
 import torch
 import torch.utils.checkpoint
-torch.backends.cudnn.enabled = False
 
 from accelerate import Accelerator
 from accelerate.logging import get_logger
@@ -185,6 +184,11 @@ def main(args, enable_xformers_memory_efficient_attention=True,):
             validation_prompt, ram_encoder_hidden_states = get_validation_prompt(args, validation_image, model)
             validation_prompt += args.added_prompt # clean, extremely detailed, best quality, sharp, clean
             negative_prompt = args.negative_prompt #dirty, messy, low quality, frames, deformed, 
+            
+            # test remove
+            validation_prompt = validation_prompt.replace('salamander', 'fish')
+            validation_prompt = 'stone'
+            
             
             if args.save_prompts:
                 txt_save_path = f"{txt_path}/{os.path.basename(image_name).split('.')[0]}.txt"
