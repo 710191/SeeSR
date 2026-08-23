@@ -26,7 +26,7 @@ from pipelines.pipeline_seesr import StableDiffusionControlNetPipeline
 from utils.wavelet_color_fix import wavelet_color_fix, adain_color_fix
 
 from ram.models.ram_lora import ram
-from dataloaders.refcoco_dataset import load_refcoco_sample
+from dataloaders.refcoco_dataset import load_refcoco_sample, scale_bbox_to_target
 from models.wan_t5_text_encoder import T5TextProjection, encode_answers, load_wan_t5_encoder
 
 from torchvision import transforms
@@ -151,18 +151,18 @@ def main(args, enable_xformers_memory_efficient_attention=True):
             generator.manual_seed(args.seed)
 
         if args.refcoco_index is not None:
-            image, question_text, answer_text, sample_name = load_refcoco_sample(args.refcoco_root, args.refcoco_split, args.refcoco_index)
-            samples = [(image, answer_text, sample_name)]
+            image, question_text, answer_text, bbox, sample_name = load_refcoco_sample(args.refcoco_root, args.refcoco_split, args.refcoco_index)
+            samples = [(image, answer_text, bbox, sample_name)]
         elif args.image_path is not None and os.path.isdir(args.image_path):
             image_names = sorted(glob.glob(f'{args.image_path}/*.*'))
-            samples = [(Image.open(name).convert("RGB"), args.answer, os.path.splitext(os.path.basename(name))[0]) for name in image_names]
+            samples = [(Image.open(name).convert("RGB"), args.answer, None, os.path.splitext(os.path.basename(name))[0]) for name in image_names]
         else:
             if args.image_path is None or args.answer is None:
                 raise ValueError("Provide either --refcoco_index, or both --image_path and --answer.")
             image = Image.open(args.image_path).convert("RGB")
-            samples = [(image, args.answer, os.path.splitext(os.path.basename(args.image_path))[0])]
+            samples = [(image, args.answer, None, os.path.splitext(os.path.basename(args.image_path))[0])]
 
-        for sample_idx_outer, (validation_image, answer_text, sample_name) in enumerate(samples):
+        for sample_idx_outer, (validation_image, answer_text, bbox, sample_name) in enumerate(samples):
             print(f'================== process {sample_idx_outer} imgs... ===================')
             print(f'answer_text: {answer_text}')
 
@@ -173,6 +173,7 @@ def main(args, enable_xformers_memory_efficient_attention=True):
                 args, t5_text_encoder, text_proj, answer_text, args.negative_prompt or "", accelerator.device, weight_dtype
             )
 
+            raw_image = validation_image
             ori_width, ori_height = validation_image.size
             rscale = args.upscale
             if ori_width < args.process_size // rscale or ori_height < args.process_size // rscale:
@@ -219,6 +220,18 @@ def main(args, enable_xformers_memory_efficient_attention=True):
                     image = adain_color_fix(image, validation_image)
 
                 image = image.resize((ori_width * rscale, ori_height * rscale))
+
+                # Strict selective mode (RefCOCO oracle bbox only): paste the model's output inside
+                # the box onto a plain bicubic upsample of the raw input everywhere else, matching
+                # how --use_bbox_loss_mask trained it (no supervision, so no claim of quality, outside
+                # the box).
+                box = scale_bbox_to_target(bbox, ori_width, ori_height, ori_width * rscale, ori_height * rscale)
+                if box is not None:
+                    x0, y0, x1, y1 = box
+                    composed = raw_image.resize((ori_width * rscale, ori_height * rscale), Image.BICUBIC)
+                    composed.paste(image.crop((x0, y0, x1, y1)), (x0, y0))
+                    image = composed
+
                 image.save(f'{args.output_dir}/sample{str(sample_idx).zfill(2)}/{sample_name}.png')
 
 

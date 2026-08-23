@@ -1,0 +1,12 @@
+預設為DAPE預測完 開始訓練diffusion 改用RefCoCo
+
+validation都是整張bicubic
+
+0. train_seesr_refcoco: finetune 1000step
+
+1. t5: 加了t5近來
+2. t5_oracle: 拿完整SeeSR checkpoint + box loss
+
+3. t5_scratch: 沒拿diffusion checkpoint
+4. t5_scratch_boxloss: 沒拿diffusion checkpoint, 改用box loss
+

@@ -30,7 +30,7 @@ from accelerate import Accelerator
 from accelerate.logging import get_logger
 from accelerate.utils import ProjectConfiguration, set_seed
 from packaging import version
-from PIL import Image
+from PIL import Image, ImageDraw
 from torchvision import transforms
 from tqdm.auto import tqdm
 from transformers import CLIPImageProcessor, CLIPTextModel, CLIPTokenizer
@@ -43,7 +43,7 @@ from diffusers.optimization import get_scheduler
 from diffusers.utils import check_min_version
 from diffusers.utils.import_utils import is_xformers_available
 
-from dataloaders.refcoco_dataset import RefCOCOAnswerDataset, load_refcoco_sample
+from dataloaders.refcoco_dataset import RefCOCOAnswerDataset, load_refcoco_sample, scale_bbox_to_target
 from models.wan_t5_text_encoder import T5TextProjection, encode_answers, load_wan_t5_encoder
 from pipelines.pipeline_seesr import StableDiffusionControlNetPipeline
 from utils.wavelet_color_fix import adain_color_fix
@@ -285,6 +285,16 @@ def parse_args(input_args=None):
     )
     parser.add_argument("--upscale", type=int, default=4, help="Downsample factor used to synthesize the LQ input.")
     parser.add_argument("--max_train_samples", type=int, default=None)
+    parser.add_argument(
+        "--use_bbox_loss_mask", action="store_true",
+        help=(
+            "Oracle strict-selective-mode experiment: restrict the diffusion loss to RefCOCO's"
+            " human-annotated bbox for that expression (not a learned prediction - see the"
+            " referring-SR discussion this flag comes from). Pixels outside the box get no training"
+            " signal, since at composition time they'd just be replaced by a bicubic upsample of the"
+            " LQ input anyway."
+        ),
+    )
 
     # Wan2.2 T5EncoderModel (see wan/image2video.py, WanI2V.__init__)
     parser.add_argument("--wan_repo_path", type=str, default="/home/a28133781/work/super_resolution/Wan2.2")
@@ -297,7 +307,13 @@ def parse_args(input_args=None):
 
     # Validation: generate one fixed (image, answer) sample at every checkpoint so progress can be
     # compared visually across checkpoints (same image/text every time, only the weights change).
-    parser.add_argument("--disable_validation", action="store_true", help="Skip validation image generation at checkpoints.")
+    parser.add_argument("--disable_validation", action="store_true", help="Skip validation image generation.")
+    parser.add_argument(
+        "--validation_steps", type=int, default=None,
+        help="How often to generate the validation image, independent of --checkpointing_steps"
+        " (e.g. a validation image every 500 steps while only checkpointing every 2000). Defaults"
+        " to --checkpointing_steps if not set.",
+    )
     parser.add_argument("--validation_refcoco_split", type=str, default="testA", help="Held-out split (not used for training) to draw the fixed validation sample from.")
     parser.add_argument("--validation_refcoco_index", type=int, default=0)
     parser.add_argument("--validation_resolution", type=int, default=512, help="Kept modest on purpose: a full --upscale-sized image would make tiled VAE dominate every checkpoint's wall time.")
@@ -314,6 +330,9 @@ def parse_args(input_args=None):
         raise ValueError(
             "`--resolution` must be divisible by 8 for consistently sized encoded images between the VAE and the controlnet encoder."
         )
+
+    if args.validation_steps is None:
+        args.validation_steps = args.checkpointing_steps
 
     return args
 
@@ -568,6 +587,7 @@ train_dataset = RefCOCOAnswerDataset(
     upscale=args.upscale,
     null_text_ratio=args.null_text_ratio,
     max_samples=args.max_train_samples,
+    include_bbox_mask=args.use_bbox_loss_mask,
 )
 
 train_dataloader = torch.utils.data.DataLoader(
@@ -621,7 +641,7 @@ if not args.disable_validation and accelerator.is_main_process:
     val_dir = os.path.join(args.output_dir, "validation")
     os.makedirs(val_dir, exist_ok=True)
 
-    val_image, val_question, val_answer, val_sample_name = load_refcoco_sample(
+    val_image, val_question, val_answer, val_bbox, val_sample_name = load_refcoco_sample(
         args.refcoco_root, args.validation_refcoco_split, args.validation_refcoco_index
     )
     with open(os.path.join(val_dir, "sample.txt"), "w") as f:
@@ -631,6 +651,18 @@ if not args.disable_validation and accelerator.is_main_process:
             f"gt_reference: gt_reference.png\nlq_input: lq_input.png (feed this into test_seesr.py"
             f" --image_path to compare against the original pipeline on the exact same input)\n"
         )
+
+    # RefCOCO's ground-truth bbox, scaled into validation_resolution x validation_resolution space
+    # once (val_image's size never changes across checkpoints), drawn as a red outline on every
+    # saved validation image purely for visual reference - not used as a loss/compute mask here.
+    val_box = scale_bbox_to_target(val_bbox, val_image.width, val_image.height, args.validation_resolution, args.validation_resolution)
+
+    def draw_val_box(pil_image):
+        if val_box is None:
+            return pil_image
+        pil_image = pil_image.copy()
+        ImageDraw.Draw(pil_image).rectangle(val_box, outline=(255, 0, 0), width=3)
+        return pil_image
 
     # Same bicubic down/up-sample degradation as RefCOCOAnswerDataset, kept at a modest fixed
     # resolution (not --upscale-sized) so tiled VAE doesn't dominate every checkpoint's wall time.
@@ -645,7 +677,7 @@ if not args.disable_validation and accelerator.is_main_process:
     # Saved once so this exact input can be fed into test_seesr.py / test_referring.py for an
     # apples-to-apples comparison against the original pipeline - gt_reference.png is just for
     # visual reference, lq_input.png is the actual --image_path to use for that comparison.
-    val_gt.save(os.path.join(val_dir, "gt_reference.png"))
+    draw_val_box(val_gt).save(os.path.join(val_dir, "gt_reference.png"))
     val_lq_image.save(os.path.join(val_dir, "lq_input.png"))
 
     ram_mean = torch.tensor([0.485, 0.456, 0.406], device=accelerator.device, dtype=weight_dtype).view(1, 3, 1, 1)
@@ -714,7 +746,7 @@ if not args.disable_validation and accelerator.is_main_process:
 
             image = adain_color_fix(image, val_lq_image)
             save_path = os.path.join(val_dir, f"checkpoint-{step}.png")
-            image.save(save_path)
+            draw_val_box(image).save(save_path)
             logger.info(f"Saved validation image to {save_path}")
 
         if unet_was_training:
@@ -846,7 +878,21 @@ for epoch in range(first_epoch, args.num_train_epochs):
                 target = noise_scheduler.get_velocity(latents, noise, timesteps)
             else:
                 raise ValueError(f"Unknown prediction type {noise_scheduler.config.prediction_type}")
-            loss = F.mse_loss(model_pred.float(), target.float(), reduction="mean")
+
+            if args.use_bbox_loss_mask:
+                # Oracle strict-selective-mode: only the RefCOCO bbox region contributes to the loss.
+                # Downsample the (B,1,resolution,resolution) pixel-space mask to the latent grid with
+                # nearest so it stays a hard 0/1 mask, then broadcast over the 4 latent channels.
+                target_mask = batch["target_mask"].to(accelerator.device, dtype=torch.float32)
+                latent_mask = F.interpolate(target_mask, size=model_pred.shape[-2:], mode="nearest")
+                mse_map = (model_pred.float() - target.float()).pow(2)
+                mask_count = latent_mask.sum() * mse_map.shape[1]
+                if mask_count > 0:
+                    loss = (mse_map * latent_mask).sum() / mask_count
+                else:
+                    loss = F.mse_loss(model_pred.float(), target.float(), reduction="mean")
+            else:
+                loss = F.mse_loss(model_pred.float(), target.float(), reduction="mean")
 
             accelerator.backward(loss)
             if accelerator.sync_gradients:
@@ -862,13 +908,12 @@ for epoch in range(first_epoch, args.num_train_epochs):
 
             if accelerator.is_main_process:
                 if global_step % args.checkpointing_steps == 0:
-
                     save_path = os.path.join(args.output_dir, f"checkpoint-{global_step}")
                     accelerator.save_state(save_path)
                     logger.info(f"Saved state to {save_path}")
 
-                    if run_validation is not None:
-                        run_validation(global_step)
+                if global_step % args.validation_steps == 0 and run_validation is not None:
+                    run_validation(global_step)
 
         logs = {"loss": loss.detach().item(), "lr": lr_scheduler.get_last_lr()[0]}
         progress_bar.set_postfix(**logs)

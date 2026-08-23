@@ -186,8 +186,8 @@ def main(args, enable_xformers_memory_efficient_attention=True,):
             negative_prompt = args.negative_prompt #dirty, messy, low quality, frames, deformed, 
             
             # test remove
-            validation_prompt = validation_prompt.replace('salamander', 'fish')
-            validation_prompt = 'stone'
+            # validation_prompt = validation_prompt.replace('salamander', 'fish')
+            # validation_prompt = 'stone'
             
             
             if args.save_prompts:
